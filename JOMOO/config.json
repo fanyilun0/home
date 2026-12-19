@@ -1,0 +1,13 @@
+{
+  "schedule": [
+    {"hour": 7,  "minute": 0,  "mode": "mid",  "label": "晨起加热"},
+    {"hour": 23, "minute": 30, "mode": "off",  "label": "睡前关闭"}
+  ],
+  "ble": {
+    "device_prefix": "JOMOO_SMART",
+    "scan_timeout": 15,
+    "connect_timeout": 15,
+    "max_retries": 3,
+    "retry_delay": 5
+  }
+}
