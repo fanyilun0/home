@@ -1,7 +1,12 @@
 {
   "schedule": [
     {"hour": 7,  "minute": 0,  "mode": "mid",  "label": "晨起加热"},
-    {"hour": 23, "minute": 30, "mode": "off",  "label": "睡前关闭"}
+    {"hour": 8, "minute": 0, "mode": "off",  "label": "晨起关闭"},
+    {"hour": 9, "minute": 30, "mode": "mid",  "label": "睡前关闭"},
+    {"hour": 12, "minute": 0, "mode": "mid",  "label": "午间加热"},
+    {"hour": 14, "minute": 0, "mode": "off",  "label": "午间关闭"},
+    {"hour": 18, "minute": 30, "mode": "mid",  "label": "晚间加热"},
+    {"hour": 23, "minute": 59, "mode": "off",  "label": "睡前关闭"}
   ],
   "ble": {
     "device_prefix": "JOMOO_SMART",
