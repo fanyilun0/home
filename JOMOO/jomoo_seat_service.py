@@ -257,30 +257,87 @@ def _format_schedule_table(entries: list[ScheduleEntry]) -> str:
     return "\n".join(lines)
 
 
+class ServiceState:
+    """可变服务状态，支持热更新."""
+
+    def __init__(self, entries: list[ScheduleEntry], ble_cfg: BleConfig) -> None:
+        self.entries = entries
+        self.ble_cfg = ble_cfg
+        self.reload_event = asyncio.Event()
+        self._config_mtime: float = 0.0
+        self._update_mtime()
+
+    def _update_mtime(self) -> None:
+        try:
+            self._config_mtime = CONFIG_PATH.stat().st_mtime
+        except OSError:
+            pass
+
+    def check_file_changed(self) -> bool:
+        """检测 config.json 文件是否被修改."""
+        try:
+            current = CONFIG_PATH.stat().st_mtime
+        except OSError:
+            return False
+        return current != self._config_mtime
+
+    def reload(self, log: logging.Logger) -> bool:
+        """重新加载配置，成功返回 True."""
+        try:
+            new_entries, new_ble = load_config()
+        except Exception as exc:
+            log.error("🔴 热更新失败，配置无效: %s（继续使用旧配置）", exc)
+            return False
+
+        old_table = _format_schedule_table(self.entries)
+        new_table = _format_schedule_table(new_entries)
+
+        self.entries = new_entries
+        self.ble_cfg = new_ble
+        self._update_mtime()
+
+        if old_table != new_table:
+            log.info("🔄 配置已热更新，新时间表:\n%s", new_table)
+        else:
+            log.info("🔄 配置已重新加载（时间表未变，BLE 参数可能已更新）")
+        return True
+
+    def request_reload(self) -> None:
+        """设置 reload 事件，唤醒调度循环."""
+        self.reload_event.set()
+
+
 async def run_scheduler(
-    entries: list[ScheduleEntry], ble_cfg: BleConfig, log: logging.Logger,
+    state: ServiceState, log: logging.Logger,
 ) -> None:
-    """主调度循环：计算下一触发时间 → sleep → 执行 → 循环."""
+    """主调度循环：计算下一触发时间 → sleep → 执行 → 循环.
+
+    支持热更新：
+    - SIGHUP 信号触发立即重载
+    - 每次心跳自动检测 config.json 文件变更
+    两种方式均会中断当前等待，立即用新配置重新计算调度。
+    """
     log.info("=" * 60)
     log.info("九牧 SQ9650 座温定时服务启动")
     log.info("配置文件: %s", CONFIG_PATH)
-    log.info("时间表:\n%s", _format_schedule_table(entries))
+    log.info("热更新: 支持 SIGHUP 信号 / config.json 文件变更自动检测")
+    log.info("时间表:\n%s", _format_schedule_table(state.entries))
 
     # 启动时立即同步到当前应处于的档位
     now = datetime.now()
-    current = _current_expected_mode(entries, now)
+    current = _current_expected_mode(state.entries, now)
     if current is not None:
         log.info(
             "当前时间 %s，应处于 [%s] 档位（来自 %02d:%02d %s），立即同步...",
             now.strftime("%H:%M"), current.mode_text,
             current.hour, current.minute, current.label,
         )
-        await ble_send(current.mode, ble_cfg, log)
+        await ble_send(current.mode, state.ble_cfg, log)
 
     # 进入调度循环
     while True:
         now = datetime.now()
-        entry, fire_at = _find_next(entries, now)
+        entry, fire_at = _find_next(state.entries, now)
         wait_secs = (fire_at - now).total_seconds()
 
         log.info(
@@ -289,30 +346,62 @@ async def run_scheduler(
             _format_duration(wait_secs),
         )
 
-        # 每小时打一次心跳，同时精确等待到目标时间
+        # 等待循环：每小时心跳 + 文件变更检测 + reload 事件监听
+        reloaded = False
         while True:
             now = datetime.now()
             remaining = (fire_at - now).total_seconds()
             if remaining <= 0:
                 break
+
             sleep_duration = min(remaining, 3600.0)
             if sleep_duration > 60:
                 log.debug(
                     "💤 等待中... 距 %02d:%02d 还剩 %s",
                     entry.hour, entry.minute, _format_duration(remaining),
                 )
-            await asyncio.sleep(sleep_duration)
+
+            # 同时等待 sleep 超时 或 reload 事件
+            state.reload_event.clear()
+            try:
+                await asyncio.wait_for(state.reload_event.wait(), timeout=sleep_duration)
+                # reload 事件触发
+                log.info("📨 收到重载信号")
+                state.reload(log)
+                reloaded = True
+                break
+            except asyncio.TimeoutError:
+                pass
+
+            # 心跳时检测文件变更
+            if state.check_file_changed():
+                log.info("📄 检测到 config.json 文件变更")
+                state.reload(log)
+                reloaded = True
+                break
+
+        if reloaded:
+            # 配置已更新，重新判断当前档位并同步
+            now = datetime.now()
+            current = _current_expected_mode(state.entries, now)
+            if current is not None:
+                log.info(
+                    "热更新后同步档位: 当前应处于 [%s]（来自 %02d:%02d %s）",
+                    current.mode_text, current.hour, current.minute, current.label,
+                )
+                await ble_send(current.mode, state.ble_cfg, log)
+            continue  # 回到外层循环，用新配置重新计算下一任务
 
         log.info(
             "🔔 触发: %02d:%02d %s → %s",
             entry.hour, entry.minute, entry.label, entry.mode_text,
         )
-        success = await ble_send(entry.mode, ble_cfg, log)
+        await ble_send(entry.mode, state.ble_cfg, log)
 
         # 执行完毕后输出全部时间表状态
         now = datetime.now()
         log.info("── 当前时间表状态 ──")
-        for e in entries:
+        for e in state.entries:
             nxt = _next_occurrence(e, now)
             tag = "（刚执行）" if e is entry else ""
             log.info(
@@ -341,25 +430,33 @@ def _format_duration(seconds: float) -> str:
 def main() -> None:
     log = setup_logging()
 
-    # 优雅退出
-    loop = asyncio.new_event_loop()
-
-    def _shutdown(sig: signal.Signals) -> None:
-        log.info("收到信号 %s，服务即将退出...", sig.name)
-        for task in asyncio.all_tasks(loop):
-            task.cancel()
-
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, _shutdown, sig)
-
     try:
         entries, ble_cfg = load_config()
     except Exception as exc:
         log.error("加载配置失败: %s", exc)
         sys.exit(1)
 
+    state = ServiceState(entries, ble_cfg)
+
+    loop = asyncio.new_event_loop()
+
+    # SIGTERM / SIGINT → 优雅退出
+    def _shutdown(sig: signal.Signals) -> None:
+        log.info("收到信号 %s，服务即将退出...", sig.name)
+        for task in asyncio.all_tasks(loop):
+            task.cancel()
+
+    # SIGHUP → 热更新配置（不中断服务）
+    def _reload(_sig: signal.Signals) -> None:
+        log.info("收到 SIGHUP 信号，触发配置热更新...")
+        state.request_reload()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, _shutdown, sig)
+    loop.add_signal_handler(signal.SIGHUP, _reload, signal.SIGHUP)
+
     try:
-        loop.run_until_complete(run_scheduler(entries, ble_cfg, log))
+        loop.run_until_complete(run_scheduler(state, log))
     except asyncio.CancelledError:
         log.info("服务已停止。")
     except KeyboardInterrupt:
