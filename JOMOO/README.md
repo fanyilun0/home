@@ -52,10 +52,19 @@ JOMOO/
 
 ```json
 {
-  "schedule": [
-    {"hour": 7,  "minute": 0,  "mode": "mid",  "label": "晨起加热"},
-    {"hour": 23, "minute": 59, "mode": "off",  "label": "睡前关闭"}
-  ],
+  "enabled": true,
+  "schedule": {
+    "weekday": [
+      {"hour": 7,  "minute": 0,  "mode": "mid",  "label": "晨起加热"},
+      {"hour": 8,  "minute": 0,  "mode": "off",  "label": "晨起关闭"},
+      {"hour": 18, "minute": 30, "mode": "mid",  "label": "晚间加热"},
+      {"hour": 23, "minute": 59, "mode": "off",  "label": "睡前关闭"}
+    ],
+    "weekend": [
+      {"hour": 8,  "minute": 30, "mode": "mid",  "label": "晨起加热"},
+      {"hour": 23, "minute": 59, "mode": "off",  "label": "睡前关闭"}
+    ]
+  },
   "ble": {
     "device_prefix": "JOMOO_SMART",
     "scan_timeout": 15,
@@ -66,7 +75,23 @@ JOMOO/
 }
 ```
 
-### schedule 字段
+### enabled — 全局开关
+
+| 值 | 行为 |
+|------|------|
+| `true` | 正常调度，按时间表下发 BLE 指令 |
+| `false` | 服务待机，自动下发 `off`（常温）关闭加热，等待重新启用 |
+
+支持热更新：修改后保存即可，无需重启服务。
+
+### schedule — 按星期分组时间表
+
+| 分组 | 适用日 | 说明 |
+|------|--------|------|
+| `weekday` | 周一 ~ 周五 | 工作日时间表 |
+| `weekend` | 周六、周日 | 周末时间表 |
+
+每个条目的字段：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
@@ -75,7 +100,9 @@ JOMOO/
 | `mode` | string | `off` = 常温(关) / `mid` = 中温 / `high` = 高温 |
 | `label` | string | 日志中的显示标签 |
 
-可添加任意数量的时间点，服务会自动按时间排序并依次调度。
+每组可添加任意数量的时间点，服务会自动按时间排序。跨日时自动切换到对应日的时间表（如周五最后一个任务执行完，下一个任务取自周末时间表）。
+
+> **向下兼容**：如果 `schedule` 写成数组（旧格式），会被视为全周统一时间表。
 
 ### ble 字段
 

@@ -4,6 +4,11 @@
 单进程长驻服务，由 launchd 守护（KeepAlive + RunAtLoad），开机自启、崩溃自恢复。
 内置调度器，根据 config.json 中的时间表自动下发 BLE 座温指令。
 
+特性：
+- 工作日 (周一~五) / 周末 (周六日) 独立时间表
+- 全局 enabled 开关（关闭时自动下发常温指令）
+- SIGHUP 热更新 / config.json 文件变更自动检测
+
 协议源自 https://github.com/sxz799/jomoo_sq9650_ble
 """
 
@@ -13,10 +18,9 @@ import asyncio
 import json
 import logging
 import logging.handlers
-import os
 import signal
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 from typing import Any
@@ -32,6 +36,8 @@ WRITE_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb"
 
 SEAT_TEMP_MAP: dict[int, str] = {0: "常温", 3: "中温", 5: "高温"}
 MODE_LABEL: dict[str, str] = {"off": "常温(关)", "mid": "中温", "high": "高温"}
+
+WEEKDAY_NAMES = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
 
 
 def _build(cmd: int, *values: int) -> bytes:
@@ -92,21 +98,45 @@ class BleConfig:
     retry_delay: float = 5.0
 
 
-def load_config() -> tuple[list[ScheduleEntry], BleConfig]:
-    with open(CONFIG_PATH, encoding="utf-8") as f:
-        raw: dict[str, Any] = json.load(f)
+@dataclass
+class ScheduleConfig:
+    enabled: bool = True
+    weekday: list[ScheduleEntry] = field(default_factory=list)  # 周一~五
+    weekend: list[ScheduleEntry] = field(default_factory=list)  # 周六日
+    ble: BleConfig = field(default_factory=BleConfig)
 
+
+def _parse_entries(raw_list: list[dict[str, Any]]) -> list[ScheduleEntry]:
     entries = [
         ScheduleEntry(
             hour=s["hour"], minute=s["minute"],
             mode=s["mode"], label=s.get("label", ""),
         )
-        for s in raw.get("schedule", [])
+        for s in raw_list
     ]
-    if not entries:
-        raise ValueError("config.json 中 schedule 为空")
-
     entries.sort(key=lambda e: (e.hour, e.minute))
+    return entries
+
+
+def load_config() -> ScheduleConfig:
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        raw: dict[str, Any] = json.load(f)
+
+    enabled = raw.get("enabled", True)
+
+    schedule_raw = raw.get("schedule", {})
+
+    # 兼容旧格式：schedule 为数组时视为全周统一时间表
+    if isinstance(schedule_raw, list):
+        entries = _parse_entries(schedule_raw)
+        weekday = entries
+        weekend = list(entries)
+    else:
+        weekday = _parse_entries(schedule_raw.get("weekday", []))
+        weekend = _parse_entries(schedule_raw.get("weekend", []))
+
+    if not weekday and not weekend:
+        raise ValueError("config.json 中 weekday 和 weekend 时间表均为空")
 
     ble_raw = raw.get("ble", {})
     ble = BleConfig(
@@ -116,7 +146,7 @@ def load_config() -> tuple[list[ScheduleEntry], BleConfig]:
         max_retries=ble_raw.get("max_retries", 3),
         retry_delay=ble_raw.get("retry_delay", 5.0),
     )
-    return entries, ble
+    return ScheduleConfig(enabled=enabled, weekday=weekday, weekend=weekend, ble=ble)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -133,7 +163,6 @@ def setup_logging() -> logging.Logger:
         "%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    # 按天轮转，保留 30 天
     fh = logging.handlers.TimedRotatingFileHandler(
         LOG_DIR / "service.log", when="midnight", backupCount=30, encoding="utf-8",
     )
@@ -141,7 +170,6 @@ def setup_logging() -> logging.Logger:
     fh.setFormatter(fmt)
     logger.addHandler(fh)
 
-    # stderr（launchd 会捕获到 service.err）
     sh = logging.StreamHandler(sys.stderr)
     sh.setLevel(logging.INFO)
     sh.setFormatter(fmt)
@@ -212,57 +240,89 @@ async def ble_send(mode: str, cfg: BleConfig, log: logging.Logger) -> bool:
 # 调度器
 # ═══════════════════════════════════════════════════════════
 
-def _next_occurrence(entry: ScheduleEntry, now: datetime) -> datetime:
-    """计算某个 ScheduleEntry 的下一次触发时间."""
-    target_today = now.replace(
-        hour=entry.hour, minute=entry.minute, second=0, microsecond=0,
-    )
-    if target_today > now:
-        return target_today
-    return target_today + timedelta(days=1)
+def _entries_for_date(cfg: ScheduleConfig, dt: datetime) -> list[ScheduleEntry]:
+    """返回指定日期适用的时间表（周一~五 → weekday，周六日 → weekend）."""
+    if dt.weekday() < 5:
+        return cfg.weekday
+    return cfg.weekend
 
 
-def _find_next(entries: list[ScheduleEntry], now: datetime) -> tuple[ScheduleEntry, datetime]:
-    """从所有条目中找出最近的下一次触发."""
-    best_entry = entries[0]
-    best_time = _next_occurrence(entries[0], now)
-    for entry in entries[1:]:
-        t = _next_occurrence(entry, now)
-        if t < best_time:
-            best_entry = entry
-            best_time = t
-    return best_entry, best_time
+def _entries_for_date_label(dt: datetime) -> str:
+    return "工作日" if dt.weekday() < 5 else "周末"
 
 
-def _current_expected_mode(entries: list[ScheduleEntry], now: datetime) -> ScheduleEntry | None:
-    """根据当前时间判断应处于哪个档位（最近一个已过时间点的 mode）."""
-    now_time = now.time()
-    past: ScheduleEntry | None = None
-    for entry in reversed(entries):
-        if entry.time <= now_time:
-            past = entry
-            break
-    if past is None:
-        past = entries[-1]
-    return past
+def _find_next(cfg: ScheduleConfig, now: datetime) -> tuple[ScheduleEntry, datetime] | None:
+    """在未来 7 天内找到最近的下一个触发点，跨日自动切换时间表."""
+    for day_offset in range(8):
+        check_date = now + timedelta(days=day_offset)
+        entries = _entries_for_date(cfg, check_date)
+        if not entries:
+            continue
+        for entry in entries:
+            fire_at = check_date.replace(
+                hour=entry.hour, minute=entry.minute, second=0, microsecond=0,
+            )
+            if day_offset > 0:
+                fire_at = fire_at.replace(
+                    year=check_date.year, month=check_date.month, day=check_date.day,
+                )
+            if fire_at > now:
+                return entry, fire_at
+    return None
 
 
-def _format_schedule_table(entries: list[ScheduleEntry]) -> str:
-    lines = ["┌─────────┬──────────┬────────────┐",
-             "│  时间   │   档位   │    标签    │",
-             "├─────────┼──────────┼────────────┤"]
+def _current_expected_mode(cfg: ScheduleConfig, now: datetime) -> ScheduleEntry | None:
+    """根据当前时间判断应处于哪个档位.
+
+    优先查今天已过的最晚条目；若今天无已过条目（如凌晨），
+    回溯最多 7 天找到最近一个已过的条目。
+    """
+    for day_offset in range(8):
+        check_date = now - timedelta(days=day_offset)
+        entries = _entries_for_date(cfg, check_date)
+        if not entries:
+            continue
+
+        if day_offset == 0:
+            now_time = now.time()
+            for entry in reversed(entries):
+                if entry.time <= now_time:
+                    return entry
+        else:
+            return entries[-1]  # 前一天的最后一条
+
+    return None
+
+
+def _format_schedule_table(entries: list[ScheduleEntry], title: str) -> str:
+    if not entries:
+        return f"  {title}: (空)"
+    lines = [
+        f"  {title}:",
+        "  ┌─────────┬──────────┬────────────┐",
+        "  │  时间   │   档位   │    标签    │",
+        "  ├─────────┼──────────┼────────────┤",
+    ]
     for e in entries:
-        lines.append(f"│  {e.hour:02d}:{e.minute:02d}  │ {e.mode_text:^8s} │ {e.label:^10s} │")
-    lines.append("└─────────┴──────────┴────────────┘")
+        lines.append(f"  │  {e.hour:02d}:{e.minute:02d}  │ {e.mode_text:^8s} │ {e.label:^10s} │")
+    lines.append("  └─────────┴──────────┴────────────┘")
     return "\n".join(lines)
+
+
+def _format_full_schedule(cfg: ScheduleConfig) -> str:
+    parts = [
+        f"  全局开关: {'✅ 已启用' if cfg.enabled else '⛔ 已禁用'}",
+        _format_schedule_table(cfg.weekday, "工作日 (周一~五)"),
+        _format_schedule_table(cfg.weekend, "周末 (周六~日)"),
+    ]
+    return "\n".join(parts)
 
 
 class ServiceState:
     """可变服务状态，支持热更新."""
 
-    def __init__(self, entries: list[ScheduleEntry], ble_cfg: BleConfig) -> None:
-        self.entries = entries
-        self.ble_cfg = ble_cfg
+    def __init__(self, cfg: ScheduleConfig) -> None:
+        self.cfg = cfg
         self.reload_event = asyncio.Event()
         self._config_mtime: float = 0.0
         self._update_mtime()
@@ -274,7 +334,6 @@ class ServiceState:
             pass
 
     def check_file_changed(self) -> bool:
-        """检测 config.json 文件是否被修改."""
         try:
             current = CONFIG_PATH.stat().st_mtime
         except OSError:
@@ -284,135 +343,193 @@ class ServiceState:
     def reload(self, log: logging.Logger) -> bool:
         """重新加载配置，成功返回 True."""
         try:
-            new_entries, new_ble = load_config()
+            new_cfg = load_config()
         except Exception as exc:
             log.error("🔴 热更新失败，配置无效: %s（继续使用旧配置）", exc)
             return False
 
-        old_table = _format_schedule_table(self.entries)
-        new_table = _format_schedule_table(new_entries)
-
-        self.entries = new_entries
-        self.ble_cfg = new_ble
+        old_enabled = self.cfg.enabled
+        self.cfg = new_cfg
         self._update_mtime()
 
-        if old_table != new_table:
-            log.info("🔄 配置已热更新，新时间表:\n%s", new_table)
-        else:
-            log.info("🔄 配置已重新加载（时间表未变，BLE 参数可能已更新）")
+        log.info("🔄 配置已热更新:\n%s", _format_full_schedule(new_cfg))
+        if old_enabled != new_cfg.enabled:
+            log.info(
+                "⚡ 全局开关变更: %s → %s",
+                "启用" if old_enabled else "禁用",
+                "启用" if new_cfg.enabled else "禁用",
+            )
         return True
 
     def request_reload(self) -> None:
-        """设置 reload 事件，唤醒调度循环."""
         self.reload_event.set()
 
 
-async def run_scheduler(
-    state: ServiceState, log: logging.Logger,
-) -> None:
-    """主调度循环：计算下一触发时间 → sleep → 执行 → 循环.
-
-    支持热更新：
-    - SIGHUP 信号触发立即重载
-    - 每次心跳自动检测 config.json 文件变更
-    两种方式均会中断当前等待，立即用新配置重新计算调度。
-    """
+async def run_scheduler(state: ServiceState, log: logging.Logger) -> None:
+    """主调度循环."""
     log.info("=" * 60)
     log.info("九牧 SQ9650 座温定时服务启动")
     log.info("配置文件: %s", CONFIG_PATH)
-    log.info("热更新: 支持 SIGHUP 信号 / config.json 文件变更自动检测")
-    log.info("时间表:\n%s", _format_schedule_table(state.entries))
+    log.info("热更新: SIGHUP 信号 / config.json 文件变更自动检测")
+    log.info("时间表:\n%s", _format_full_schedule(state.cfg))
 
-    # 启动时立即同步到当前应处于的档位
+    # 启动时同步
+    await _sync_current_mode(state, log)
+
+    while True:
+        # ── 全局开关检查 ──
+        if not state.cfg.enabled:
+            log.info("⛔ 全局开关已关闭，服务待机中（等待热更新重新启用）...")
+            await _wait_for_reload(state, log)
+            if state.cfg.enabled:
+                log.info("✅ 全局开关已重新启用，恢复调度...")
+                await _sync_current_mode(state, log)
+            continue
+
+        # ── 计算下一任务 ──
+        now = datetime.now()
+        result = _find_next(state.cfg, now)
+
+        if result is None:
+            log.warning("未找到可调度的任务，等待配置更新...")
+            await _wait_for_reload(state, log)
+            continue
+
+        entry, fire_at = result
+        wait_secs = (fire_at - now).total_seconds()
+        day_label = _entries_for_date_label(fire_at)
+        day_name = WEEKDAY_NAMES[fire_at.weekday()]
+
+        log.info(
+            "⏳ 下一任务: %s %s %02d:%02d %s [%s]，距现在 %s",
+            fire_at.strftime("%m-%d"), day_name, entry.hour, entry.minute,
+            entry.label, entry.mode_text, _format_duration(wait_secs),
+        )
+
+        # ── 等待循环 ──
+        reloaded = await _wait_until(state, log, fire_at, entry)
+
+        if reloaded:
+            if not state.cfg.enabled:
+                log.info("⛔ 热更新后全局开关已关闭，下发常温关闭指令...")
+                await ble_send("off", state.cfg.ble, log)
+            else:
+                await _sync_current_mode(state, log)
+            continue
+
+        # ── 触发执行 ──
+        if not state.cfg.enabled:
+            continue
+
+        log.info(
+            "🔔 触发: %s %02d:%02d %s → %s",
+            day_name, entry.hour, entry.minute, entry.label, entry.mode_text,
+        )
+        await ble_send(entry.mode, state.cfg.ble, log)
+
+        # 执行后输出时间表状态
+        _log_schedule_status(state.cfg, log, entry)
+
+        await asyncio.sleep(1)
+
+
+async def _sync_current_mode(state: ServiceState, log: logging.Logger) -> None:
+    """同步到当前时间应处于的档位."""
+    if not state.cfg.enabled:
+        return
     now = datetime.now()
-    current = _current_expected_mode(state.entries, now)
+    current = _current_expected_mode(state.cfg, now)
+    day_label = _entries_for_date_label(now)
     if current is not None:
         log.info(
-            "当前时间 %s，应处于 [%s] 档位（来自 %02d:%02d %s），立即同步...",
-            now.strftime("%H:%M"), current.mode_text,
-            current.hour, current.minute, current.label,
+            "当前 %s %s %s，应处于 [%s]（来自 %02d:%02d %s），立即同步...",
+            day_label, WEEKDAY_NAMES[now.weekday()], now.strftime("%H:%M"),
+            current.mode_text, current.hour, current.minute, current.label,
         )
-        await ble_send(current.mode, state.ble_cfg, log)
+        await ble_send(current.mode, state.cfg.ble, log)
+    else:
+        log.info("当前时间段无对应档位，跳过同步。")
 
-    # 进入调度循环
+
+async def _wait_for_reload(state: ServiceState, log: logging.Logger) -> None:
+    """阻塞等待直到收到热更新信号或检测到文件变更."""
     while True:
-        now = datetime.now()
-        entry, fire_at = _find_next(state.entries, now)
-        wait_secs = (fire_at - now).total_seconds()
-
-        log.info(
-            "⏳ 下一任务: %02d:%02d %s [%s]，距现在 %s",
-            entry.hour, entry.minute, entry.label, entry.mode_text,
-            _format_duration(wait_secs),
-        )
-
-        # 等待循环：每小时心跳 + 文件变更检测 + reload 事件监听
-        reloaded = False
-        while True:
-            now = datetime.now()
-            remaining = (fire_at - now).total_seconds()
-            if remaining <= 0:
-                break
-
-            sleep_duration = min(remaining, 3600.0)
-            if sleep_duration > 60:
-                log.debug(
-                    "💤 等待中... 距 %02d:%02d 还剩 %s",
-                    entry.hour, entry.minute, _format_duration(remaining),
-                )
-
-            # 同时等待 sleep 超时 或 reload 事件
-            state.reload_event.clear()
-            try:
-                await asyncio.wait_for(state.reload_event.wait(), timeout=sleep_duration)
-                # reload 事件触发
-                log.info("📨 收到重载信号")
-                state.reload(log)
-                reloaded = True
-                break
-            except asyncio.TimeoutError:
-                pass
-
-            # 心跳时检测文件变更
+        state.reload_event.clear()
+        try:
+            await asyncio.wait_for(state.reload_event.wait(), timeout=3600.0)
+            log.info("📨 收到重载信号")
+            state.reload(log)
+            return
+        except asyncio.TimeoutError:
             if state.check_file_changed():
                 log.info("📄 检测到 config.json 文件变更")
                 state.reload(log)
-                reloaded = True
-                break
+                return
 
-        if reloaded:
-            # 配置已更新，重新判断当前档位并同步
-            now = datetime.now()
-            current = _current_expected_mode(state.entries, now)
-            if current is not None:
-                log.info(
-                    "热更新后同步档位: 当前应处于 [%s]（来自 %02d:%02d %s）",
-                    current.mode_text, current.hour, current.minute, current.label,
-                )
-                await ble_send(current.mode, state.ble_cfg, log)
-            continue  # 回到外层循环，用新配置重新计算下一任务
 
-        log.info(
-            "🔔 触发: %02d:%02d %s → %s",
-            entry.hour, entry.minute, entry.label, entry.mode_text,
-        )
-        await ble_send(entry.mode, state.ble_cfg, log)
-
-        # 执行完毕后输出全部时间表状态
+async def _wait_until(
+    state: ServiceState, log: logging.Logger,
+    fire_at: datetime, entry: ScheduleEntry,
+) -> bool:
+    """等待到目标时间，返回是否中途被热更新中断."""
+    while True:
         now = datetime.now()
-        log.info("── 当前时间表状态 ──")
-        for e in state.entries:
-            nxt = _next_occurrence(e, now)
-            tag = "（刚执行）" if e is entry else ""
-            log.info(
-                "  %02d:%02d %s [%s] → 下次: %s %s",
-                e.hour, e.minute, e.label, e.mode_text,
-                nxt.strftime("%m-%d %H:%M"), tag,
-            )
-        log.info("─" * 40)
+        remaining = (fire_at - now).total_seconds()
+        if remaining <= 0:
+            return False
 
-        # 避免同一秒重复触发
-        await asyncio.sleep(1)
+        sleep_duration = min(remaining, 3600.0)
+        if sleep_duration > 60:
+            log.debug(
+                "💤 等待中... 距 %02d:%02d 还剩 %s",
+                entry.hour, entry.minute, _format_duration(remaining),
+            )
+
+        state.reload_event.clear()
+        try:
+            await asyncio.wait_for(state.reload_event.wait(), timeout=sleep_duration)
+            log.info("📨 收到重载信号")
+            state.reload(log)
+            return True
+        except asyncio.TimeoutError:
+            pass
+
+        if state.check_file_changed():
+            log.info("📄 检测到 config.json 文件变更")
+            state.reload(log)
+            return True
+
+
+def _log_schedule_status(
+    cfg: ScheduleConfig, log: logging.Logger, just_ran: ScheduleEntry | None = None,
+) -> None:
+    now = datetime.now()
+    today_entries = _entries_for_date(cfg, now)
+    day_label = _entries_for_date_label(now)
+
+    log.info("── 今日（%s %s）时间表状态 ──", day_label, WEEKDAY_NAMES[now.weekday()])
+    if not today_entries:
+        log.info("  (无计划)")
+    else:
+        for e in today_entries:
+            fire = now.replace(hour=e.hour, minute=e.minute, second=0, microsecond=0)
+            if fire <= now:
+                status = "✓ 已过" if e is not just_ran else "✓ 刚执行"
+            else:
+                status = f"… 待执行（{_format_duration((fire - now).total_seconds())}后）"
+            log.info(
+                "  %02d:%02d %s [%s] %s", e.hour, e.minute, e.label, e.mode_text, status,
+            )
+
+    nxt = _find_next(cfg, now)
+    if nxt:
+        ne, nt = nxt
+        log.info(
+            "  ▸ 下一任务: %s %s %02d:%02d %s",
+            nt.strftime("%m-%d"), WEEKDAY_NAMES[nt.weekday()],
+            ne.hour, ne.minute, ne.label,
+        )
+    log.info("─" * 40)
 
 
 def _format_duration(seconds: float) -> str:
@@ -431,22 +548,19 @@ def main() -> None:
     log = setup_logging()
 
     try:
-        entries, ble_cfg = load_config()
+        cfg = load_config()
     except Exception as exc:
         log.error("加载配置失败: %s", exc)
         sys.exit(1)
 
-    state = ServiceState(entries, ble_cfg)
-
+    state = ServiceState(cfg)
     loop = asyncio.new_event_loop()
 
-    # SIGTERM / SIGINT → 优雅退出
     def _shutdown(sig: signal.Signals) -> None:
         log.info("收到信号 %s，服务即将退出...", sig.name)
         for task in asyncio.all_tasks(loop):
             task.cancel()
 
-    # SIGHUP → 热更新配置（不中断服务）
     def _reload(_sig: signal.Signals) -> None:
         log.info("收到 SIGHUP 信号，触发配置热更新...")
         state.request_reload()
